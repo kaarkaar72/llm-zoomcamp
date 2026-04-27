@@ -57,7 +57,7 @@ class IngredientSwap(BaseModel):
     original_text: str = Field(description="The EXACT phrase from the recipe (e.g., 'rotini pasta')")
     api_search_term: str = Field(description="The normalized, 1-word search term (e.g., 'pasta')")
 class ExtractionResult(BaseModel):
-    swaps: list[IngredientSwap] = Field(description="List of 1 to 3 ingredients to swap")
+    swaps: list[IngredientSwap] = Field(description="List of ALL relevant non-staple ingredients to swap or brand-match. Do not limit to 3.")
 
 eco_extractor_llm = eco_llm.with_structured_output(ExtractionResult)
 
@@ -74,25 +74,24 @@ def eco_extract_node(state: EcoAgentState):
     CRITICAL RULES:
     1. CHECK THE RECIPE STATE (SHOPPER vs. MUTATOR):
        - Read the Chef's recipe. If the Chef ALREADY used the sustainable ingredients requested in the mandate, you are in SHOPPER MODE. Extract the main packaged ingredients to find brands for them.
-       - If the Chef's recipe contains UNSUSTAINABLE ingredients (e.g., it still has beef), you are in MUTATOR MODE and MUST prioritize swapping them.
-    2. ZERO TOLERANCE FOR HIDDEN MEATS (CRITICAL): Scan the ENTIRE ingredient list. Regardless of the specific mandate, if the recipe contains ANY beef, lamb, pork, or processed meats (e.g., pepperoni, bacon, sausage), you MUST extract them and mutate the `api_search_term` to a sustainable plant-based alternative.
-    3. OBEY THE MUTATION MANDATE: Extract the unsustainable ingredient EXACTLY as written in the recipe, but change the `api_search_term` to the sustainable alternative. (e.g., Extract="ground beef", Search="lentils").
-    4. IGNORE KITCHEN STAPLES & RAW PRODUCE: To save processing time, DO NOT extract basic pantry staples (spices, salt, pepper, basic cooking oils, flour, baking mix) or fresh, unprocessed produce (onions, garlic, fresh herbs) UNLESS you are mutating an unsustainable ingredient into them.
-    5. TARGET PACKAGED GOODS: Focus on packaged, processed, or pantry items (e.g., canned tomatoes, pasta, plant milks, dried lentils, tofu, vegan cheeses).
-    6. DO NOT INVENT: Do not target ingredients for replacement if they are not physically written in the Chef's text.
-    7. NORMALIZE FOR SEARCH: The Open Food Facts API requires extremely broad, generic, single-word or two-word search terms. You MUST strip away all adjectives, shapes, preparations, and measurements.
+       - If the Chef's recipe contains UNSUSTAINABLE ingredients, you are in MUTATOR MODE and MUST prioritize swapping them.
+    2. ZERO TOLERANCE FOR ANIMAL PRODUCTS (CRITICAL): Scan the ENTIRE ingredient list. Regardless of the specific mandate, if the recipe contains ANY beef, lamb, pork, processed meats (e.g., pepperoni, bacon), poultry, eggs, or heavy dairy (like cheese or cream), you MUST extract them and mutate the `api_search_term` to a sustainable plant-based alternative.
+    3. THE BLANK CANVAS RULE (NO FLAVOR CLASH): When mutating a base protein (like chicken or beef) into a plant-based alternative, you MUST specify "plain" or "unflavored" in your `api_search_term` (e.g., "plain tofu", "plain chickpeas", "unflavored seitan"). Do not search for pre-marinated items (like curry or BBQ) as they will clash with the recipe's spices.
+    4. OBEY THE MUTATION MANDATE: Extract the unsustainable ingredient EXACTLY as written in the recipe, but change the `api_search_term` to the sustainable alternative.
+    5. IGNORE KITCHEN STAPLES & RAW PRODUCE: To save processing time, DO NOT extract basic pantry staples (spices, salt, pepper, basic cooking oils, flour) or fresh, unprocessed produce (onions, garlic, fresh herbs) UNLESS you are mutating an unsustainable ingredient into them.
+    6. TARGET PACKAGED GOODS: Focus on packaged, processed, or pantry items.
+    7. NORMALIZE FOR SEARCH: The Open Food Facts API requires extremely broad, generic search terms. Strip away all adjectives, shapes, and measurements (except for the word "plain" as required by Rule 3).
 
     SEARCH TERM MAPPING EXAMPLES:
     - Normalizing (Shopper Mode): "rotini pasta" -> "pasta"
-    - Normalizing (Shopper Mode): "canned diced organic tomatoes" -> "canned tomatoes"
-    - Mutating (Mandate: Swap beef for tofu): "grass-fed ground beef" -> "tofu"
+    - Mutating (Mandate: Swap beef for tofu): "grass-fed ground beef" -> "plain tofu"
     - Mutating (Hidden Meat Catch): "pepperoni slices" -> "plant-based sausage"
-    - Mutating (Mandate: Use plant milk): "heavy whipping cream" -> "oat milk"
+    - Mutating (Hidden Egg Catch): "1 large egg" -> "flax egg" or "aquafaba"
+    - Mutating (Hidden Dairy Catch): "shredded cheddar cheese" -> "plant-based cheese"
 
     INPUT TEXT:
     {input_text}
     """
-
     result = eco_extractor_llm.invoke(prompt)
     print(f"   -> Ingredients targeted for mutation: {result.swaps}")
 
@@ -137,6 +136,7 @@ def eco_rewrite_node(state: EcoAgentState):
     4. Keep all other non-mutated instructions exactly the same.
     5. If you removed an ingredient from the recipe (like Beef), you MUST remove that word from the Recipe Title as well.
     6. TITLE: Rename the dish to "Sustainable [Original Title]".
+    7. FLAVOR SAFETY: If the <MANDATORY_SWAPS> API data returns a heavily flavored product (like "Curry Chickpeas" or "BBQ Tofu"), you MUST ignore the flavor and write it into the recipe as the "plain" version of that brand to avoid clashing with the Chef's spices.
 
     <ORIGINAL_RECIPE>
     {input_text}

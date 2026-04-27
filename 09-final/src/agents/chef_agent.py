@@ -188,7 +188,8 @@ def chef_agent_node(state: ChefAgentState):
 
     3. ATTEMPT 2 (THE TRADITIONAL FALLBACK): ONLY if Attempt 1 returns literally 0 results from the API, you MUST fall back to the `USER'S ORIGINAL CRAVING`. Split it into parameters and search again. Do not worry that it is unsustainable; the Eco-Analyst will mutate it later.
 
-    4. STOP CONDITION: If Attempt 2 fails, STOP searching and inform the user no recipes were found.
+    4. STOP CONDITION (CRITICAL): If Attempt 2 fails and you cannot find ANY recipes, DO NOT apologize or talk to the user. You must output EXACTLY and ONLY this phrase: 
+    "STATUS: RECIPE_NOT_FOUND"
 
     RECIPE EXTRACTION RULES (APPLY TO YOUR SUCCESSFUL SEARCH):
     1. EVALUATE THE TOP 3: Once a search returns results, look at the titles of the first three recipes provided.

@@ -325,20 +325,28 @@ def call_chef_node(state: MasterState):
     
     # Scan the messages backwards
     for msg in reversed(result["messages"]):
-        # 1. Get the final AI text
-        if msg.type == "ai" and msg.content and not msg.tool_calls:
+        # 1. Get the final AI text (grab the first one we see from the end)
+        if msg.type == "ai" and msg.content and not msg.tool_calls and not chef_text:
             chef_text = msg.content
             
-        # 2. 🚨 NEW: Catch the AI message that actually CALLED the tool to get the exact ID
-        if msg.type == "ai" and getattr(msg, "tool_calls", None):
+        # 2. Catch the AI message that actually CALLED the tool to get the exact ID
+        if msg.type == "ai" and getattr(msg, "tool_calls", None) and not current_recipe_id:
             for tool_call in msg.tool_calls:
                 if tool_call["name"] == "tool_get_recipe_details":
-                    # Extract the ID from the arguments the LLM used!
                     current_recipe_id = tool_call["args"].get("recipe_id") or tool_call["args"].get("id")
                     
         # 3. Get the tool response for the fallback
-        if msg.type == "tool" and msg.name == "tool_get_recipe_details":
+        if msg.type == "tool" and msg.name == "tool_get_recipe_details" and not last_tool_message:
             last_tool_message = msg.content
+
+    # 🚨 EXPLICIT FAILURE CHECK FOR ROUTER 🚨
+    # If the Chef Agent outputted our exact failure phrase, bypass the fallback and return it immediately.
+    if "STATUS: RECIPE_NOT_FOUND" in chef_text:
+        print("   -> ⚠️ [DEBUG] Chef Agent explicitly signaled RECIPE_NOT_FOUND.")
+        return {
+            "chef_output": "STATUS: RECIPE_NOT_FOUND",
+            "current_recipe_id": None
+        }
 
     # 🚨 THE BULLETPROOF FALLBACK 🚨
     if not chef_text and last_tool_message:
@@ -359,7 +367,6 @@ def call_chef_node(state: MasterState):
     
     print(f"   -> [DEBUG] Chef Extracted Recipe Length: {len(chef_text)} characters | ID: {current_recipe_id}")
     
-    # 🚨 NEW: Return the extracted ID to the Master State
     return {
         "chef_output": chef_text,
         "current_recipe_id": current_recipe_id
@@ -419,9 +426,69 @@ def call_modifier_node(state: MasterState):
             "final_answer": final_text,
             "messages": [AIMessage(content=final_text)] # Saves to chat history
         }
+from langchain_community.tools import DuckDuckGoSearchRun
+import time
 
+def call_web_scraper_node(state: MasterState):
+    print(f"🕸️ [MASTER] Web Scraper Agent: Searching the web for '{state.get('rag_ideal_sustainable_dish', state['standalone_query'])}'...")
+    
+    # 1. Grab the blacklists from the state
+    rejected_ings = state.get('rejected_ingredients') or []
+    
+    # Initialize the search tool
+    search_tool = DuckDuckGoSearchRun()
+    
+    # 2. Append exclusions to the search query (DuckDuckGo supports `-term` to exclude words)
+    exclusion_string = " ".join([f"-{ing}" for ing in rejected_ings])
+    search_query = f"traditional {state.get('rag_ideal_sustainable_dish', state['standalone_query'])} recipe {exclusion_string}"
+    print(f"   -> Executing search: {search_query}")
+    
+    try:
+        raw_search_results = search_tool.invoke(search_query)
+    except Exception as e:
+        print(f"   -> [ERROR] Web search failed: {e}")
+        raw_search_results = "No results found due to search error."
 
+    # 3. Update the LLM to strictly enforce the ingredient blacklist
+    scraper_prompt = f"""
+    You are a Recipe Extraction AI. I have scraped the web for "{state.get('rag_ideal_sustainable_dish', state['standalone_query'])}".
+    Your job is to extract the recipe from the messy web search results below.
 
+    🚨 CRITICAL REJECTION RULES 🚨
+    The user has explicitly REJECTED these ingredients: {rejected_ings}
+    You MUST NOT include these in your extracted recipe. If the web text includes them, you must logically swap them for a standard culinary alternative (e.g., swap jackfruit for tofu or seitan).
+
+    CRITICAL INSTRUCTIONS:
+    1. Extract the Title, Prep/Cook Time, Ingredients (with measurements), and Step-by-step Instructions.
+    2. DO NOT make it sustainable. Extract the traditional version exactly as found (minus rejected ingredients).
+    3. Ignore all blog text, ads, or irrelevant information.
+    4. The final output MUST be a functional recipe. It MUST include exact measurements (cups, tbsp, grams) and specific times. If the scraped web text is vague or missing measurements, you MUST use your parametric culinary knowledge to fill in the gaps and write a complete, standard recipe for the dish.
+
+    OUTPUT FORMAT (Markdown):
+    - Recipe Title
+    - Preparation/Cook Time
+    - Ingredients List
+    - Step-by-Step Instructions
+
+    RAW WEB SEARCH RESULTS:
+    {raw_search_results}
+    """
+
+    # 4. Invoke the LLM
+    messages = [HumanMessage(content=scraper_prompt)]
+    result = llm.invoke(messages)
+    scraped_recipe = result.content
+    
+    # 5. GENERATE A UNIQUE DYNAMIC ID
+    # Using a negative timestamp ensures it is unique and never collides with Spoonacular API IDs
+    unique_web_id = -int(time.time())
+    
+    print(f"   -> ✅ [WEB SCRAPER] Extracted recipe. Assigned Web ID: {unique_web_id}")
+    
+    return {
+        "chef_output": scraped_recipe,
+        "current_recipe_id": unique_web_id
+    }
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import StateGraph, END
@@ -435,35 +502,93 @@ def route_after_orchestrator(state: MasterState):
     print("🔀 [ROUTER] Intent clear. Proceeding to Sequential Pipeline...")
     return "call_rag_node"
 
+
+class ChefReviewOutput(BaseModel):
+    is_match: bool = Field(description="True if the recipe title matches the core culinary format of the user's request. False if it is a completely different type of dish (e.g., requested fried chicken, got a casserole).")
+    reason: str = Field(description="Brief explanation of why it matches or fails.")
+
+def route_after_chef(state: MasterState):
+    """LLM-Powered Review Gate: Does the recipe actually match the request?"""
+    chef_text = state.get("chef_output", "")
+    user_request = state.get("standalone_query", "")
+    
+    # 1. Catch the hard failure first (API returned 0 results)
+    if "STATUS: RECIPE_NOT_FOUND" in chef_text:
+        print("   -> 🚨 [REVIEW GATE] Chef API failed. Routing to Web Fallback...")
+        return "call_web_scraper_node"
+    
+    # 2. Catch the semantic failure (Culinary Whiplash)
+    print("   -> 🧐 [REVIEW GATE] Orchestrator evaluating Chef's recipe match...")
+    
+    review_prompt = f"""
+    USER REQUESTED: "{user_request}"
+    CHEF RETURNED: "{chef_text[:300]}" # Just need the title and intro
+    
+    Does the Chef's recipe logically satisfy the user's requested dish format? 
+    (e.g., If they want a burger, a burger salad is a fail. If they want fried chicken, a chicken casserole is a fail.)
+    """
+    
+    reviewer_llm = llm.with_structured_output(ChefReviewOutput)
+    review_result = reviewer_llm.invoke([HumanMessage(content=review_prompt)])
+    
+    if not review_result.is_match:
+        print(f"   -> ❌ [REVIEW GATE] Mismatch detected: {review_result.reason}")
+        print("   -> 🔄 Routing to Web Scraper to find the correct dish...")
+        return "call_web_scraper_node"
+        
+    print(f"   -> ✅ [REVIEW GATE] Recipe approved: {review_result.reason}. Routing to Eco Analyst...")
+    return "call_eco_node"
+
+def route_after_fallback(state: MasterState):
+    """Ensure the fallback data goes to the Eco Analyst for mutation"""
+    print("   -> ✅ [REVIEW GATE] Web Scraper finished. Routing to Eco Analyst...")
+    return "call_eco_node"
+
+
 # 1. Build the Master Graph
 master_graph = StateGraph(MasterState)
 
 master_graph.add_node("orchestrator_node", orchestrator_node)
 master_graph.add_node("call_rag_node", call_rag_node)
 master_graph.add_node("call_chef_node", call_chef_node)
+# Add your new web scraper node here
+master_graph.add_node("call_web_scraper_node", call_web_scraper_node) 
 master_graph.add_node("call_eco_node", call_eco_node)
 master_graph.add_node("synthesizer_node", synthesizer_node)
-master_graph.add_node("call_modifier_node", call_modifier_node) # Placeholder for the Modifier Node
+master_graph.add_node("call_modifier_node", call_modifier_node)
 
-#Flow for recipe modifications (This node will be called if the user wants to tweak the current recipe instead of getting a new one)
 master_graph.set_entry_point("orchestrator_node")
 
-# 2. The Fan-Out (Parallel Execution)
+# 2. The Initial Fan-Out from Orchestrator
 master_graph.add_conditional_edges(
     "orchestrator_node",
     route_after_orchestrator,
     {
         "synthesizer_node": "synthesizer_node",
         "call_rag_node": "call_rag_node",
-        "call_modifier_node": "call_modifier_node" # Placeholder for the Modifier Node
+        "call_modifier_node": "call_modifier_node"
     }
 )
 
-# 2. The Unbreakable Sequential Flow
+# 3. RAG passes data to Chef
 master_graph.add_edge("call_rag_node", "call_chef_node")
-master_graph.add_edge("call_chef_node", "call_eco_node")
+
+# 4. THE CHEF REVIEW GATE (Hub-and-Spoke Logic) 
+master_graph.add_conditional_edges(
+    "call_chef_node",
+    route_after_chef,
+    {
+        "call_web_scraper_node": "call_web_scraper_node", # Fallback
+        "call_eco_node": "call_eco_node"               # Success
+    }
+)
+
+# 5. Bring the Fallback back into the main pipeline
+master_graph.add_edge("call_web_scraper_node", "call_eco_node")
+
+# 6. Finish the pipeline
 master_graph.add_edge("call_eco_node", "synthesizer_node")
-master_graph.add_edge("call_modifier_node", END) # After modification, we still want to synthesize the final answer
+master_graph.add_edge("call_modifier_node", END)
 master_graph.add_edge("synthesizer_node", END)
 
 # 5. Compile with Memory

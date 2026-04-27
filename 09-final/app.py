@@ -81,7 +81,9 @@ if prompt := st.chat_input("E.g., I want to make a hearty beef and cheese casser
                     elif node_name == "call_modifier_node":
                         status.update(label="🌶️ Sous-Chef tweaking the recipe...")
                         st.write("✔️ Modifier applied your requested changes.")
-                        
+                    elif node_name == "call_web_scraper_node":
+                        status.update(label="🕸️ Web Scraper gathering additional context...")
+                        st.write("✔️ Web Scraper found extra insights from the web.")
                     elif node_name == "synthesizer_node":
                         status.update(label="✍️ Synthesizing final response...")
                         st.write("✔️ Final formatting complete.")
