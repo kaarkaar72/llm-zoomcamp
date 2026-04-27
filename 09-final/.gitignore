@@ -1,0 +1,44 @@
+# Environment files and credentials
+.env
+.env.*
+*.env
+secrets.json
+credentials.json
+
+# Python virtual environments
+venv/
+env/
+*.venv
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.cache/
+
+# Databases and local data
+*.db
+*.sqlite3
+/data/raw/**
+
+# Build and packaging
+build/
+dist/
+*.egg-info/
+.python-version
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+coverage.xml
+htmlcov/
